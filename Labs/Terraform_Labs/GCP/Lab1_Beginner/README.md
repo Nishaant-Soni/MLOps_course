@@ -64,6 +64,7 @@ Lab1_Beginner/
 ├── terraform.tfvars.example
 ├── main.tf                     # network, firewall, buckets, model card, IAM, VM module call
 ├── outputs.tf
+├── screenshots/                # proof of a successful run (section 5)
 └── modules/
     └── web_vm/                 # reusable VM module
         ├── main.tf
@@ -329,7 +330,29 @@ terraform destroy                                      # the APIs stay enabled o
 
 ---
 
-## 5. Cost
+## 5. Proof of a successful run
+
+Screenshots from a real run of this lab on GCP.
+
+**`terraform apply`: all 11 resources created, with outputs**
+
+![terraform apply](screenshots/tf_apply.png)
+
+**The VM's status page at `web_url`**: nginx is running, and the model card was downloaded from the `models` bucket using the VM's read-only service account
+
+![VM status page](screenshots/web_instance.png)
+
+**GCP Console → Compute Engine**: the VM is running on Debian 12, with the labels Terraform added
+
+![GCP console VM details](screenshots/gcp_console_vm_instance.png)
+
+**`terraform destroy`: all 11 resources removed**
+
+![terraform destroy](screenshots/tf_destroy.png)
+
+---
+
+## 6. Cost
 
 The VM is an `e2-micro` with a 12 GB standard disk in `us-central1`, which
 falls within GCP's Always Free tier (one e2-micro per billing account). The
@@ -338,7 +361,7 @@ but run `terraform destroy` when you're finished anyway.
 
 ---
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
@@ -352,7 +375,7 @@ but run `terraform destroy` when you're finished anyway.
 
 ---
 
-## 7. Terraform concepts covered
+## 8. Terraform concepts covered
 
 - **Providers and version pinning**: `required_providers`, `.terraform.lock.hcl`
 - **Remote state and locking**: the `gcs` backend with partial config (`-backend-config`)
