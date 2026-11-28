@@ -1,0 +1,13 @@
+# Terraform working files - never commit these
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+
+# Per-user values (copy the *.example files instead)
+terraform.tfvars
+backend.hcl
+
+# Keep the provider lock files so everyone gets the same provider version
+!.terraform.lock.hcl

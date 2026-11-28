@@ -1,180 +1,366 @@
-# Terraform Beginner Lab (GCP Version)
+# Terraform Lab 1 (GCP): An ML Model Host as Code
 
-## Objective
-Learn the fundamentals of Terraform by creating, managing, and destroying a simple GCP infrastructure resource. By the end of this lab, students will:
+This lab uses **Terraform** to build, change and destroy a small piece of ML
+infrastructure on **Google Cloud**. One `terraform apply` creates:
 
-- Understand the purpose of Terraform.
-- Install and configure Terraform.
-- Write and apply a basic Terraform configuration.
-- Use Terraform commands to manage infrastructure.
-- You can follow along step by step, or you can just run the commands using the code in `main.tf`.
-- The video for the lab can be found [here](). # need to add a video link
+- a private **VPC network and subnet**, with **firewall rules** for HTTP and IAP-only SSH
+- three **Cloud Storage buckets** for an ML pipeline (`raw`, `processed`, `models`), created with `for_each`
+- a **model card** (`model_card.json`) that Terraform writes into the `models` bucket
+- a **least-privilege service account** that can only read the `models` bucket
+- a **Debian 12 VM** (from a reusable module) that installs nginx at boot, downloads the model card from GCS and serves it over HTTP
 
-## Prerequisites
-- A GCP account with billing enabled.
-- Google Cloud CLI installed and configured.
-- A project set up in GCP with a linked billing account.
-- Terraform installed on your local machine (https://developer.hashicorp.com/terraform/tutorials/gcp-get-started/install-cli).
+Terraform state is kept in a **versioned, locked GCS bucket** rather than on
+your laptop.
 
-### Create a Service Account and Key
+```
+                         ┌──────────────── VPC  mlops-tf-lab-vpc ────────────────┐
+  you ── HTTP :80 ──────▶│ firewall allow-http ─▶ VM mlops-tf-lab-vm (e2-micro)   │
+  IAP ── SSH  :22 ──────▶│ firewall allow-ssh-iap     nginx: /  /health           │
+                         │                                  /model_card.json      │
+                         └───────────────────────────────────────┬───────────────┘
+                                         runs as SA mlops-tf-lab-vm (objectViewer)
+                                                                 │ reads at boot
+   GCS: <project>-mlops-tf-lab-raw   -processed   -models ◀──────┘ model_card.json
+   GCS: <project>-tfstate  ◀── Terraform state (versioned, locked)
+```
 
-1. Open the GCP Console.
-2. Navigate to **IAM & Admin > Service Accounts**.
-3. Click **Create Service Account**.
-4. Enter a name (e.g., `terraform-service-account`).
-5. Assign the `Editor` role for simplicity (or specific roles as required).
-6. Click **Create and Continue**.
-7. Generate and download the JSON key file.
+---
 
-### Set the environment variables
+## 1. What I changed from the original lab
 
-1. Open a terminal or command prompt.
-2. Run the following command to set the `GOOGLE_APPLICATION_CREDENTIALS` environment variable:
+The original lab was a single `main.tf` with hard-coded values: one `f1-micro`
+VM on the `default` network (no way to reach it, nothing running on it) and
+one bucket with a hard-coded name. State was stored locally. I rewrote the
+Terraform code itself:
 
-    ```bash
-    export GOOGLE_APPLICATION_CREDENTIALS="/path/to/your-key-file.json"
-    ```
+| # | Change | Where | What it does / why |
+|---|---|---|---|
+| 1 | **Variables, validation and outputs** | `variables.tf`, `outputs.tf`, `terraform.tfvars.example` | Nothing is hard-coded any more; one config works for any project. `validation` blocks reject bad input at `plan` time (for example, a costly machine type, a zone outside the region, a bad CIDR or an unknown environment). Outputs print the VM IP, URLs, bucket names and a ready-to-use SSH command. |
+| 2 | **Remote state in GCS + a bootstrap stack** | `backend.tf`, `backend.hcl.example`, `bootstrap/` | State is stored in a versioned GCS bucket with locking, so it isn't lost with your laptop, two people can't `apply` at once, and old versions can be restored. Because the bucket must exist before `terraform init`, a separate `bootstrap/` stack (with local state) creates it and enables the required Google APIs. |
+| 3 | **Custom VPC, subnet and firewall rules** | `main.tf` | Replaces the `default` network with a dedicated VPC (`auto_create_subnetworks = false`) and a `10.10.0.0/24` subnet. Port 80 is open only to `var.http_source_ranges`. SSH (22) is open **only** to Google's IAP range `35.235.240.0/20`, so SSH is never exposed to the internet. |
+| 4 | **Reusable VM module + startup script** | `modules/web_vm/` | The VM is a module with its own inputs and outputs. Its `startup.sh.tftpl` is rendered with `templatefile()`: it installs nginx, reads instance details from the metadata server, downloads the model card from GCS (with retries while IAM propagates) and serves a status page. Shielded VM and OS Login are turned on, and `allow_stopping_for_update` lets machine-type changes apply in place. |
+| 5 | **ML data buckets with `for_each` + `dynamic` blocks** | `main.tf`, `var.data_buckets` | Buckets are driven by a map. Add a key to get a new bucket. Each bucket can turn on versioning (used for `models`) and an optional delete-after-N-days lifecycle rule (generated by a `dynamic` block only when it's set). All buckets enforce uniform access and block public access. |
+| 6 | **Model card object + least-privilege IAM** | `main.tf` | Terraform writes `model_card.json` with `jsonencode()`, including the real bucket URLs. A dedicated service account gets `roles/storage.objectViewer` on the **models bucket only**, instead of the default Compute SA, which has project-wide Editor. `depends_on` makes sure the grant exists before the VM boots. |
+| 7 | **Pinned versions and default labels** | `versions.tf` | Terraform `>= 1.5` and Google provider `~> 8.0` are pinned, and `.terraform.lock.hcl` is committed. `default_labels` adds `project`, `environment`, `owner` and `managed-by` labels to every resource automatically. |
+| 8 | **Fixes to the original** | — | `f1-micro` → `e2-micro`. `debian-11` (end of life) → `debian-12`. Fixed the missing quote in the original README's code (`zone = "us-central1-a`). Replaced the downloaded service account key with `gcloud auth application-default login`, since long-lived keys are a security risk and often blocked by organization policy. Added a `.gitignore` so state files and personal settings are never committed. |
 
-    Replace `/path/to/your-key-file.json` with the actual path to your key file. This will only work for the current session. If you want to set this variable permanently, you will have to set the environment variable in your system's environment variables, based on the OS you are using.
+---
 
-## Part 1: Setting up Terraform
+## 2. Project layout
 
-1. Verify Terraform is installed on your local machine:
-    ```bash
-    terraform --version
-    ```
+```
+Lab1_Beginner/
+├── README.md
+├── .gitignore
+├── bootstrap/                  # run once: enables APIs, creates the state bucket
+│   ├── main.tf
+│   ├── variables.tf
+│   ├── outputs.tf
+│   └── terraform.tfvars.example
+├── versions.tf                 # Terraform + provider versions, provider config, default labels
+├── backend.tf                  # GCS remote state (bucket supplied via backend.hcl)
+├── backend.hcl.example
+├── variables.tf                # all inputs, with validation
+├── terraform.tfvars.example
+├── main.tf                     # network, firewall, buckets, model card, IAM, VM module call
+├── outputs.tf
+└── modules/
+    └── web_vm/                 # reusable VM module
+        ├── main.tf
+        ├── variables.tf
+        ├── outputs.tf
+        └── startup.sh.tftpl    # boot script rendered by templatefile()
+```
 
-2. Create a directory for your Terraform files:
-    ```bash
-    mkdir terraform-lab-gcp
-    cd terraform-lab-gcp
-    ```
+---
 
-3. Create a file named `main.tf` and add the following code:
-    ```hcl
-    provider "google" {
-        project = "your-project-id" # Replace with your project ID
-        region  = "us-central1"
-        zone    = "us-central1-a"
-    }
+## 3. Prerequisites (starting from a clean machine)
 
-    resource "google_compute_instance" "vm_instance" {
-        name         = "terraform-vm"
-        machine_type = "f1-micro"
-        zone         = "us-central1-a"
+| Tool | Version used | Needed for |
+|---|---|---|
+| Git | any recent version | cloning this repo |
+| Terraform | **1.15.3** (anything ≥ 1.5 works) | everything |
+| Google Cloud CLI (`gcloud`) | any recent version | logging in, SSH, checking resources |
+| `curl` | preinstalled on macOS/Linux | testing the web server |
+| A GCP project **with billing enabled** | — | you need **Owner** (or Editor + Service Account Admin + Project IAM Admin) on it |
 
-        boot_disk {
-            initialize_params {
-                image = "debian-cloud/debian-11"
-            }
-        }
+### 3.1 Install Git and clone this repo
 
-        network_interface {
-            network = "default"
-        }
-    }
-    ```
-    The `provider` block configures the Google Cloud provider, specifying the project, region, and zone. The `resource` block creates a VM instance with the specified configuration.
+- **macOS:** `xcode-select --install` (or `brew install git`)
+- **Linux (Debian/Ubuntu):** `sudo apt update && sudo apt install git`
+- **Windows:** install from <https://git-scm.com/download/win> (this also gives you Git Bash)
 
-    The machine type is set to `f1-micro`, which is a free tier instance type. The `zone` is set to `us-central1-a`, which is a default zone in the `us-central1` region. 
-    
-    The `boot_disk` block specifies the image to use for the boot disk, and the `network_interface` block configures the network settings.
+Check it with `git --version`, then clone the repo and move into this lab's folder:
 
-4. Initialize Terraform:
-    ```bash
-    terraform init
-    ```
-    On initialization, Terraform will download the required providers and plugins.
+```bash
+git clone https://github.com/Nishaant-Soni/MLOps_course.git
+cd MLOps_course/Labs/Terraform_Labs/GCP/Lab1_Beginner
+```
 
-## Part 2: Applying the Terraform Configuration
+Every command below is run from this `Lab1_Beginner/` folder unless it says otherwise.
 
-1. **Plan the infrastructure**: Review the changes that Terraform will make to your infrastructure.
-    ```bash
-    terraform plan
-    ```
+### 3.2 Install Terraform
 
-2. **Apply the infrastructure**: Apply the changes to your infrastructure.
-    ```bash
-    terraform apply
-    ```
-    Confirm by typing `yes` at the prompt. You can also use the `terraform apply -auto-approve` command to automatically approve the changes.
+- **macOS (Homebrew):**
+  ```bash
+  brew tap hashicorp/tap
+  brew install hashicorp/tap/terraform
+  ```
+- **Linux (Debian/Ubuntu):**
+  ```bash
+  wget -O- https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+  echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+  sudo apt update && sudo apt install terraform
+  ```
+- **Windows:** `choco install terraform`, or download it from <https://developer.hashicorp.com/terraform/install>. Use Git Bash or WSL to run the commands below.
 
-3. **View the changes in the GCP Console**: Check the **Compute Engine** section to see the instance created by Terraform.
+Check it: `terraform version` should print `Terraform v1.5.0` or newer.
 
-## Part 3: Modifying Resources
+### 3.3 Install the Google Cloud CLI
 
-You can modify any resource in the configuration file and apply the changes using the `terraform apply` command.
+- **macOS:** `brew install --cask google-cloud-sdk`
+- **Linux / Windows:** follow <https://cloud.google.com/sdk/docs/install>
 
-1. **Modify the VM instance**: Add labels to the VM instance and change the machine type.
-    ```hcl
-    resource "google_compute_instance" "vm_instance" {
-        name         = "terraform-vm"
-        machine_type = "e2-micro" # Change the machine type
-        zone         = "us-central1-a
+Check it: `gcloud version`.
 
-        labels = {
-            environment = "development"
-            owner = "team-terraform"
-        }
+### 3.4 Log in and choose your project
 
-        boot_disk {
-            initialize_params {
-                image = "debian-cloud/debian-11"
-                size = 12 # Increase the size of the boot disk
-            }
-        }
+```bash
+gcloud auth login                         # lets you run gcloud commands
+gcloud auth application-default login     # lets Terraform use your credentials (ADC)
+gcloud config set project YOUR_PROJECT_ID
+gcloud auth application-default set-quota-project YOUR_PROJECT_ID
+```
 
-        network_interface {
-            network = "default"
-        }
-    }
-    ```
+Make sure the Google account you pick in **both** browser windows has access
+to the project. To find your project ID, run `gcloud projects list`.
 
-2. **Apply the changes**: Apply the changes to your infrastructure.
-    ```bash
-    terraform apply
-    ```
+> You do **not** need a service account key file. The original lab used
+> one; Application Default Credentials replace it.
 
-3. **View the changes in the GCP Console**: Check the **Compute Engine** section and confirm the machine type, labels and boot disk size.
+---
 
-## Part 4: Adding More Resources
+## 4. Running the lab
 
-1. **Add a Cloud Storage bucket**:
-    ```hcl
-    resource "google_storage_bucket" "terraform-lab-bucket" {
-        name          = "terraform-lab-bucket-unique-name" # must be unique
-        location      = "us-central1"
-        force_destroy = true
-    }
-    ```
+All commands start from the `Lab1_Beginner/` folder you `cd`'d into in step 3.1.
 
-2. **Apply the changes**:
-    ```bash
-    terraform apply
-    ```
+### Step 1: Bootstrap (one time only)
 
-3. **View the changes in the GCP Console**: Check the **Cloud Storage** section and confirm that the bucket was created.
+This enables the Compute, IAM, Storage and Resource Manager APIs and creates
+the state bucket `<project-id>-tfstate`.
 
-## Part 5: Destroying Resources
+```bash
+cd bootstrap
+cp terraform.tfvars.example terraform.tfvars
+# edit terraform.tfvars and set project_id = "YOUR_PROJECT_ID"
+terraform init
+terraform apply          # type "yes"
+cd ..
+```
 
-1. **Use the `terraform destroy` command**: Destroy the resources that Terraform created.
-    ```bash
-    terraform destroy
-    ```
-    Confirm by typing `yes` at the prompt.
+**Success looks like** (enabling the APIs takes about 1 minute):
 
-2. **View the changes in the GCP Console**: Check the resources in the GCP Console and confirm that they were destroyed.
+```
+Apply complete! Resources: 5 added, 0 changed, 0 destroyed.
 
-3. **Destroy using the config file**: Another way to destroy a resource is to remove it from the configuration file and then run `terraform apply`. Terraform will detect the changes and destroy the resource. Use `terraform plan` to preview the changes.
+Outputs:
+enabled_apis = tolist([
+  "cloudresourcemanager.googleapis.com",
+  "compute.googleapis.com",
+  "iam.googleapis.com",
+  "storage.googleapis.com",
+])
+state_bucket = "YOUR_PROJECT_ID-tfstate"
+```
 
-## Part 6: Understanding Different Terraform Files
+### Step 2: Configure the main stack
 
-1. **State file**:
-    Terraform uses state files to keep track of the resources it manages. The state file is created when you run `terraform apply` and contains information about the resources Terraform manages.
+```bash
+cp terraform.tfvars.example terraform.tfvars
+cp backend.hcl.example backend.hcl
+```
 
-    The state file `terraform.tfstate` is a JSON file that contains the current state of the resources Terraform manages.
+Edit both files and replace `your-gcp-project-id` with your project ID. In
+`backend.hcl`, the bucket must match the `state_bucket` output from Step 1.
 
-    State files are critical for tracking changes; ensure they are securely stored. No manual changes should ever be made to the state file.
+### Step 3: Init, plan, apply
 
-2. **Terraform directory**:
-    When you execute `terraform init`, a `.terraform` directory is created in the current working directory, and all the required plugins and provider files are downloaded in this directory.
+```bash
+terraform init -backend-config=backend.hcl
+terraform plan
+terraform apply          # type "yes"
+```
+
+**`init` succeeds** when you see `Successfully configured the backend "gcs"!`
+and `Terraform has been successfully initialized!`
+
+**`plan` should show 11 resources to create:**
+
+```
+  # google_compute_firewall.allow_http will be created
+  # google_compute_firewall.allow_ssh_iap will be created
+  # google_compute_network.vpc will be created
+  # google_compute_subnetwork.subnet will be created
+  # google_service_account.vm will be created
+  # google_storage_bucket.data["models"] will be created
+  # google_storage_bucket.data["processed"] will be created
+  # google_storage_bucket.data["raw"] will be created
+  # google_storage_bucket_iam_member.vm_reads_models will be created
+  # google_storage_bucket_object.model_card will be created
+  # module.web_vm.google_compute_instance.this will be created
+Plan: 11 to add, 0 to change, 0 to destroy.
+```
+
+**`apply` succeeds** with output like this (your IP will be different):
+
+```
+Apply complete! Resources: 11 added, 0 changed, 0 destroyed.
+
+Outputs:
+bucket_urls = {
+  "models" = "gs://YOUR_PROJECT_ID-mlops-tf-lab-models"
+  "processed" = "gs://YOUR_PROJECT_ID-mlops-tf-lab-processed"
+  "raw" = "gs://YOUR_PROJECT_ID-mlops-tf-lab-raw"
+}
+model_card_url = "http://34.29.121.189/model_card.json"
+ssh_command = "gcloud compute ssh mlops-tf-lab-vm --zone us-central1-a --tunnel-through-iap --project YOUR_PROJECT_ID"
+vm_external_ip = "34.29.121.189"
+vm_name = "mlops-tf-lab-vm"
+vm_service_account = "mlops-tf-lab-vm@YOUR_PROJECT_ID.iam.gserviceaccount.com"
+web_url = "http://34.29.121.189"
+```
+
+### Step 4: Check that it works
+
+The VM needs about **1–2 minutes** after `apply` to install nginx. Then run:
+
+```bash
+curl "$(terraform output -raw web_url)/health"
+curl "$(terraform output -raw model_card_url)"
+```
+
+Or open `terraform output -raw web_url` in a browser.
+
+**Success looks like this:**
+
+- `/health` returns `ok`
+- `/` shows a status page with **Instance** `mlops-tf-lab-vm`, **Zone** `us-central1-a`, **Machine type** `e2-micro`, **Environment** `dev` and **Model card** `loaded from gs://…-models/model_card.json`
+- `/model_card.json` returns:
+  ```json
+  {
+    "buckets": { "models": "gs://…-models", "processed": "gs://…-processed", "raw": "gs://…-raw" },
+    "environment": "dev",
+    "framework": "scikit-learn",
+    "metrics": { "accuracy": 0.97 },
+    "model_name": "iris-classifier",
+    "version": "1.0.0"
+  }
+  ```
+
+That shows the whole chain worked: Terraform created the bucket and the
+object, granted the service account read access, and the VM used that
+service account to download the file and serve it.
+
+Other things to check:
+
+```bash
+# State is in GCS, not local (no terraform.tfstate file in this folder):
+gcloud storage ls gs://YOUR_PROJECT_ID-tfstate/lab1-beginner/
+#   -> gs://YOUR_PROJECT_ID-tfstate/lab1-beginner/default.tfstate
+
+# Re-running plan finds no drift:
+terraform plan
+#   -> No changes. Your infrastructure matches the configuration.
+
+# SSH through IAP (port 22 is closed to the internet):
+eval "$(terraform output -raw ssh_command)"
+#   then on the VM: sudo cat /var/log/lab-startup.log
+```
+
+In the GCP Console: **Compute Engine → VM instances** shows `mlops-tf-lab-vm`,
+**VPC network** shows `mlops-tf-lab-vpc` with its two firewall rules, and
+**Cloud Storage → Buckets** shows the three data buckets plus the state bucket.
+Every resource has the `managed-by: terraform` label.
+
+### Step 5: Change the infrastructure
+
+Terraform changes only what is different. Try these:
+
+```bash
+# Resize the VM in place (Terraform stops it, changes the type, starts it):
+terraform plan -var machine_type=e2-small
+#   ~ machine_type = "e2-micro" -> "e2-small"
+#   Plan: 0 to add, 1 to change, 0 to destroy.
+
+# Validation blocks an expensive machine type before anything is created:
+terraform plan -var machine_type=n2-standard-8
+#   Error: Invalid value for variable
+#   machine_type must be e2-micro, e2-small or e2-medium (keeps lab costs low).
+
+# Add a bucket by adding a key to the map in terraform.tfvars:
+#   data_buckets = {
+#     raw       = { versioning = false, delete_after_days = 30 }
+#     processed = { versioning = false, delete_after_days = 90 }
+#     models    = { versioning = true }
+#     features  = { versioning = false, delete_after_days = 60 }
+#   }
+terraform plan
+#   google_storage_bucket.data["features"] will be created
+#   Plan: 1 to add, 0 to change, 0 to destroy.
+```
+
+Run `terraform apply` with the same arguments to make a change for real.
+
+### Step 6: Clean up
+
+```bash
+terraform destroy        # type "yes" (removes all 11 resources, ~1 min)
+```
+
+**Success looks like** `Destroy complete! Resources: 11 destroyed.`
+
+To also remove the state bucket (do this only when you're completely done):
+
+```bash
+cd bootstrap
+terraform apply -var allow_state_bucket_destroy=true   # lets the bucket be deleted with its contents
+terraform destroy                                      # the APIs stay enabled on purpose
+```
+
+---
+
+## 5. Cost
+
+The VM is an `e2-micro` with a 12 GB standard disk in `us-central1`, which
+falls within GCP's Always Free tier (one e2-micro per billing account). The
+buckets hold a few KB. Running the lab for an hour should cost close to $0,
+but run `terraform destroy` when you're finished anyway.
+
+---
+
+## 6. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `Error 403: ... does not have permission` or `project not found` | ADC is logged in as a different Google account. Run `gcloud auth application-default login` again and pick the account that owns the project. |
+| `Error 403: Compute Engine API has not been used in project ...` | Step 1 (bootstrap) wasn't run, or ran on a different project. |
+| `Failed to get existing workspaces: ... bucket doesn't exist` during `init` | The `bucket` in `backend.hcl` doesn't match the bootstrap `state_bucket` output. |
+| `Error 409: ... bucket name is not available` | Bucket names are global. The project ID is part of the name, so this only happens if you changed `name_prefix` to something already taken. Pick another prefix. |
+| `curl` times out right after apply | The startup script is still running. Wait 1–2 minutes. If it still fails, SSH in and run `sudo cat /var/log/lab-startup.log`. |
+| Status page says `Model card: not downloaded` | IAM didn't propagate within 5 minutes (rare). Run `terraform apply -replace=module.web_vm.google_compute_instance.this` to reboot the VM fresh. |
+| `Error acquiring the state lock` | Another `terraform` command is running, or one crashed. If you're sure nothing else is running, use `terraform force-unlock LOCK_ID`. |
+
+---
+
+## 7. Terraform concepts covered
+
+- **Providers and version pinning**: `required_providers`, `.terraform.lock.hcl`
+- **Remote state and locking**: the `gcs` backend with partial config (`-backend-config`)
+- **Input variables, `validation` and `optional()` object attributes**
+- **Outputs**, read by scripts with `terraform output -raw`
+- **`for_each` over a map**, `each.key` / `each.value`
+- **`dynamic` blocks**: generate nested blocks only when needed
+- **Modules**: `source = "./modules/web_vm"`, module inputs and outputs
+- **Built-in functions**: `templatefile()`, `jsonencode()`, `cidrhost()`, `startswith()`
+- **Implicit and explicit dependencies**: references vs. `depends_on`
+- **Lifecycle of infrastructure**: `init` → `plan` → `apply` → modify → `destroy`

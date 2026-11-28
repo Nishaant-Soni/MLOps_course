@@ -1,0 +1,13 @@
+# Copy this file to terraform.tfvars and edit. Only project_id is required;
+# everything else has a sensible default in variables.tf.
+project_id = "your-gcp-project-id"
+
+region       = "us-central1"
+zone         = "us-central1-a"
+environment  = "dev"
+owner        = "mlops-student"
+machine_type = "e2-micro"
+disk_size_gb = 12
+
+# Lock the web server down to your own IP (find it with `curl ifconfig.me`):
+# http_source_ranges = ["203.0.113.7/32"]

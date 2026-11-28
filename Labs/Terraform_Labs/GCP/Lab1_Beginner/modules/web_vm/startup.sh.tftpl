@@ -1,0 +1,54 @@
+#!/bin/bash
+# Rendered by Terraform's templatefile(). Dollar-brace placeholders are filled
+# in by Terraform; plain $VARS and $(commands) are left for bash.
+set -euo pipefail
+exec > >(tee -a /var/log/lab-startup.log) 2>&1
+echo "[startup] begin $(date -Is)"
+
+apt-get update -y
+apt-get install -y nginx
+
+WEBROOT=/var/www/html
+MD=http://metadata.google.internal/computeMetadata/v1/instance
+INSTANCE_NAME=$(curl -sf -H "Metadata-Flavor: Google" "$MD/name")
+ZONE=$(curl -sf -H "Metadata-Flavor: Google" "$MD/zone" | awk -F/ '{print $NF}')
+MACHINE_TYPE=$(curl -sf -H "Metadata-Flavor: Google" "$MD/machine-type" | awk -F/ '{print $NF}')
+
+# Download the model card from the models bucket. IAM grants can take a minute
+# to propagate after `terraform apply`, so retry for up to ~5 minutes.
+MODEL_STATUS="not downloaded"
+for i in $(seq 1 30); do
+  if gcloud storage cp "${model_card_uri}" "$WEBROOT/model_card.json"; then
+    MODEL_STATUS="loaded from ${model_card_uri}"
+    break
+  fi
+  echo "[startup] model card not readable yet (attempt $i), retrying in 10s"
+  sleep 10
+done
+
+cat > "$WEBROOT/health" <<EOF
+ok
+EOF
+
+cat > "$WEBROOT/index.html" <<EOF
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>${server_greeting}</title></head>
+<body style="font-family: sans-serif; max-width: 40rem; margin: 2rem auto;">
+  <h1>${server_greeting}</h1>
+  <p>Provisioned by Terraform.</p>
+  <ul>
+    <li><b>Instance:</b> $INSTANCE_NAME</li>
+    <li><b>Zone:</b> $ZONE</li>
+    <li><b>Machine type:</b> $MACHINE_TYPE</li>
+    <li><b>Environment:</b> ${environment}</li>
+    <li><b>Model card:</b> $MODEL_STATUS</li>
+  </ul>
+  <p><a href="/model_card.json">/model_card.json</a> &middot; <a href="/health">/health</a></p>
+</body>
+</html>
+EOF
+
+systemctl enable --now nginx
+systemctl reload nginx
+echo "[startup] done $(date -Is)"

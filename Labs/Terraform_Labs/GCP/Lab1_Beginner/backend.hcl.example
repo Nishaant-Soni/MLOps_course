@@ -1,0 +1,4 @@
+# Copy to backend.hcl. The bucket is printed by `terraform output state_bucket`
+# in ./bootstrap (it is always "<project-id>-tfstate").
+bucket = "your-gcp-project-id-tfstate"
+prefix = "lab1-beginner"
