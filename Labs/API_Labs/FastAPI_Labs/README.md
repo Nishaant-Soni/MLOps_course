@@ -1,150 +1,286 @@
+# FastAPI Lab – Wine Cultivar Classifier API
+
+This lab serves a machine-learning model as a REST API with [FastAPI](https://fastapi.tiangolo.com/) and [uvicorn](https://www.uvicorn.org/).
+It started from the course's FastAPI lab, which served an Iris decision tree. I reworked the **API layer itself** (how the model is loaded, validated, served, secured and observed). I also switched the model to a RandomForest pipeline trained on the UCI **Wine** dataset.
+
+Section 1 lists what I changed. Sections 2–5 explain how to install, run and test the lab.
 
 ---
-- Video Explanation: [FastAPI lab](https://www.youtube.com/watch?v=KReburHqRIQ&list=PLcS4TrUUc53LeKBIyXAaERFKBJ3dvc9GZ&index=4)
-- Blog: [FastAPI Lab-1](https://www.mlwithramin.com/blog/fastapi-lab1)
+
+## 1. Changes I made vs. the original lab
+
+The original lab had one `POST /predict` endpoint that loaded `iris_model.pkl` from disk **on every request** and returned only a class number. My changes, grouped by FastAPI concept:
+
+### 1.1 Model lifecycle: lifespan startup loading and hot reload (`main.py`, `predict.py`)
+- **Before:** `predict_data()` called `joblib.load("../model/iris_model.pkl")` on every request. That meant repeated disk I/O, and the relative path only worked when you started from `src/`.
+- **After:** A FastAPI **`lifespan`** handler builds a `ModelService` and loads the model **once** at startup, storing it on `app.state`. Routes get it through **dependency injection** (`Depends(get_model_service)`).
+- If the model file is missing, the app still starts. `/health` returns **503** and prediction calls return a clear 503 message (a custom **exception handler** for `ModelNotLoadedError`) instead of a generic 500.
+- `POST /model/reload` swaps in a newly trained model **without restarting the server**. The swap is protected by a lock so requests already in progress always see a consistent model.
+- Paths are resolved relative to the code (`config.py`), so the app works from any directory, and they can be overridden with environment variables.
+
+### 1.2 Validation with Pydantic v2 (`schemas.py`)
+- Every input field has a **range constraint** (`Field(gt=0, le=20)` and so on). Negative or impossible values get a **422** with one error per field.
+- `extra="forbid"` rejects unknown or misspelled fields (for example `"colour"`) instead of silently ignoring them.
+- An **example payload** is part of the schema, so the `/docs` page is pre-filled with a working request.
+- `BatchRequest` limits batches to between 1 and `MAX_BATCH_SIZE` samples.
+
+### 1.3 Richer responses and new endpoints (`main.py`, `predict.py`)
+- `/predict` now returns the **cultivar name**, **confidence**, **probabilities for every class**, the **model version** that produced the prediction, and **warnings** when an input is valid but outside the range the model saw in training. Example: `proline=2400` is allowed, but the largest value in the training split was 1515.
+- `/predict/batch` classifies many samples in **one** call to the model.
+- `/model/info` exposes the metadata saved at training time, including test accuracy and macro F1.
+- Endpoints are grouped by **tags** in the OpenAPI docs, and each one declares a `response_model`.
+
+### 1.4 Security: API-key dependency (`main.py`)
+- The admin endpoint `/model/reload` is protected by FastAPI's **`APIKeyHeader`** security scheme. It returns **401** without a valid `X-API-Key`. The key is compared with `secrets.compare_digest` so timing differences don't leak it. It compares bytes rather than strings, so a header with non-ASCII characters gets a 401 instead of crashing the server with a 500. Because it uses a security scheme, the `/docs` page shows an **Authorize** button.
+
+### 1.5 Observability: HTTP middleware (`main.py`)
+- A custom **`@app.middleware("http")`** gives every request an `X-Request-ID` (or reuses one the client sends) and adds an `X-Process-Time-Ms` header. It also logs one line per request with method, path, status and latency.
+
+### 1.6 Concurrency fix: sync vs. async handlers (`main.py`)
+- The original declared `predict` as `async def` even though model inference is CPU-bound. That blocks the event loop and stalls every other request while it runs.
+- The prediction and reload routes are now plain `def`. FastAPI runs those in a **thread pool**, so the server keeps handling other requests in the meantime. Lightweight routes (`/health`, `/model/info`) stay `async`.
+
+### 1.7 Model and data (`data.py`, `train.py`)
+- **Dataset:** Iris (4 features) → **UCI Wine** (178 samples, 13 chemical features, 3 cultivars), with a stratified 75/25 split.
+- **Model:** `DecisionTreeClassifier` → a **`StandardScaler` + `RandomForestClassifier`** pipeline.
+- `train.py` saves a **single bundle** containing the pipeline plus metadata: version, timestamp, sklearn version, feature and class names, test metrics, and the training range of each feature. The API uses this bundle for `/model/info`, version tags and out-of-range warnings.
+
+### 1.8 Automated tests (`tests/test_api.py`)
+- 10 `pytest` tests using FastAPI's `TestClient`. They cover the happy path, 422 validation, out-of-range warnings, batch limits, model info, 401/200 API-key behaviour, and 503 when the model is missing.
 
 ---
 
-## Overview
+## 2. What you need to install
 
-In this Lab, we will learn how to expose ML models as APIs using [FastAPI](https://fastapi.tiangolo.com/) and [uvicorn](https://www.uvicorn.org/).
-1. **FastAPI**: FastAPI is a modern, fast (high-performance), web framework for building APIs with Python based on standard Python type hints.
-2. **uvicorn**: Uvicorn is an [Asynchronous Server Gateway Interface - ASGI](https://youtu.be/vKjCkeJGbNk) web server implementation for Python. It is often used to serve FastAPI aplications.
+| Tool | Version | Why |
+|---|---|---|
+| Python | **3.10 – 3.12** (tested on 3.12.6) | `scikit-learn==1.5.1` has no wheels for Python 3.13+ |
+| pip | comes with Python | installs the dependencies |
+| git | any recent | clones the repo |
+| curl | any (pre-installed on macOS/Linux and Windows 10+) | optional, for calling the API from a terminal |
 
-The workflow involves the following steps:
-1. Training a Decision Tree Classifier on Iris Dataset.
-2. Serving the trained model as an API using FastAPI and uvicorn.
+**Install Python**
+- **macOS:** `brew install python@3.12`, or use the installer from <https://www.python.org/downloads/>
+- **Windows:** use the installer from <https://www.python.org/downloads/> and tick **"Add python.exe to PATH"**
+- **Linux (Debian/Ubuntu):** `sudo apt install python3.12 python3.12-venv`
 
-## Setting up the lab
+Check it: `python3 --version` (on Windows: `python --version`) should print 3.10, 3.11 or 3.12.
 
-1. Create a virtual environment(e.g. **fastapi_lab1_env**).
-2. Activate the environment and install the required packages using `pip install -r requirements.txt`.
+Python packages (installed in section 3 from `requirements.txt`):
+
+```
+scikit-learn==1.5.1     # model training / inference
+fastapi[all]==0.111.1   # FastAPI + uvicorn + pydantic v2 + httpx (for TestClient)
+pytest==8.3.3           # test runner
+```
+
+---
+
+## 3. Setup
+
+```bash
+# Clone the repo and move into the lab
+git clone https://github.com/Nishaant-Soni/MLOps_course.git
+cd MLOps_course/Labs/API_Labs/FastAPI_Labs
+
+# Create and activate a virtual environment
+python3 -m venv .venv
+source .venv/bin/activate          # Windows (PowerShell): .venv\Scripts\Activate.ps1
+
+# Install dependencies
+pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+Your prompt should now start with `(.venv)`. Every command below assumes the venv is active.
 
 ### Project structure
 
 ```
-mlops_labs
-└── fastapi_lab1
-    ├── assets/
-    ├── fastapi_lab1_env/
-    ├── model/
-    │   └── iris_model.pkl
-    ├── src/
-    │   ├── __init__.py
-    │   ├── data.py
-    │   ├── main.py
-    │   ├── predict.py
-    │   └── train.py
-    ├── README.md
-    └── requirements.txt
+FastAPI_Labs/
+├── model/
+│   └── wine_model.pkl      # model bundle (pipeline + metadata), created by train.py
+├── src/
+│   ├── config.py           # paths and settings, overridable with env vars
+│   ├── data.py             # loads and splits the Wine dataset
+│   ├── train.py            # trains the pipeline and saves the model bundle
+│   ├── predict.py          # ModelService: loads the model once, predicts, hot-reloads
+│   ├── schemas.py          # Pydantic request/response models with validation
+│   └── main.py             # FastAPI app: lifespan, middleware, routes, auth
+├── tests/
+│   └── test_api.py         # 10 API tests using FastAPI's TestClient
+├── pytest.ini
+├── requirements.txt
+└── README.md
 ```
-
-Note:
-- **fastapi[all]** in **requirements.txt** will install optional additional dependencies for fastapi which contains **uvicorn** too.
-
-## Running the Lab
-
-1. First step is to train a Decision Tree Classifier(Although you have **`model/iris_model.pkl`** when you cloned from the repo, let's create a new model). To do this, move into **src/** folder with
-    ```bash
-    cd src
-    ```
-2. To train the Decision Tree Classifier, run:
-    ```bash
-    python train.py
-    ```
-3. To serve the trained model as an API, run:
-    ```bash
-    uvicorn app:main --reload
-    ```
-4. Testing endpoints - to view the documentation of your api model you can use [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) (or) [http://localhost:8000/docs](http://localhost:8000/docs) after you run you run your FastAPI app.
-    
-![API page](assets/docs.png)
-   
-You can also test out the results of your endpoints by interacting with them. Click on the dropdown button of your endpoint -> Try it out -> Fill the Request body -> Click on Execute button.
-
-![API response](assets/api_response.png)
-
-- You can also use other tools like [Postman](https://www.postman.com/) for API testing.
-
-### FastAPI Syntax
-
-- The instance of FASTAPI class can be defined as:
-    ```bash
-    app = FastAPI()
-     ```
-- When you run a FastAPI application, you often pass this app instance to an ASGI server uvicorn. The server then uses the app instance to handle incoming web requests and send responses based on the routes and logic you’ve defined in your FastAPI application.
-- To run a FastAPI application, run:
-    ```
-    uvicorn main:app --reload
-    ```
-- In this command, **main** is the name of the Python file containing your app instance (without the .py extension), and **app** is the name of the instance itself. The **--reload** flag tells uvicorn to restart the server whenever code changes are detected, which is useful during development and should not be used in production.
-- All the functions which should be used as API should be prefixed by **@app.get("/followed_by_endpoint_name")** or **@app.post("/followed_by_endpoint_name")**. This particular syntax is used to define route handlers (which function should handle an incoming request based on the URL and HTTP method), which are the functions responsible for responding to client requests to a given endpoint.
-    1. **Decorator (@)**: This symbol is used to define a decorator, which is a way to dynamically add functionality to functions or methods. In FastAPI, decorators are used to associate a function with a particular HTTP method and path.
-    2. **App Instance (app)**: This represents an instance of the FastAPI class. It is the core of your application and maintains the list of defined routes, request handlers, and other configurations.
-    3. **HTTP Method (get, post, etc.)**: The HTTP method specifies the type of HTTP request the route will respond to. For example, get is used for retrieving data, and post is used for sending data to the server. FastAPI provides a decorator for each standard HTTP method, such as @app.put, @app.delete, @app.patch, and @app.options, allowing you to define handlers for different types of client requests. For detailed info refer to this webiste by [Mdn](https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods).
-    4. **Path/Endpoint ("/endpoint_name")**: This is the URL path where the API will be accessible. When a client makes a request to this path using the specified HTTP method, FastAPI will execute the associated function and return the response.
-- Using **async** in FastAPI allows for non-blocking operations, enabling the server to handle other requests while waiting for I/O tasks, like database queries or model loading, to complete. This leads to improved concurrency and resource utilization, enhancing the application's ability to manage multiple simultaneous requests efficiently.
-
-### Data Models in FastAPI
-
-##### 1. IrisData class
-
-```python
-class IrisData(BaseModel):
-    petal_length: float
-    sepal_length:float
-    petal_width:float
-    sepal_width:float
-```
-
-The **IrisData** class is a [Pydantic model](https://docs.pydantic.dev/latest/concepts/models/) which defines the expected structure of the data for a request body. When you use it as a type annotation for a route operation parameter, FastAPI will perform the following actions:
-- **Request Body Reading:** FastAPI will read the request body as JSON.
-- **Data Conversion:** It will convert the corresponding types, if necessary.
-- **Data Validation:** It will validate the data. If the data is invalid, it will return a 422 Unprocessable Entity error response with details about what was incorrect.
-
-#### 2. IrisResponse class
-
-```python
-class IrisResponse(BaseModel):
-    response:int
-```
-
-The **IrisResponse** class is another Pydantic model that defines the structure of the response data for an endpoint. When you specify **response_model=IrisResponse** in a route operation, it tells FastAPI to:
-- **Serialize the Output**: Convert the output data to JSON format according to the IrisResponse model.
-- **Document the API**: Include the IrisResponse model in the generated API documentation, so API consumers know what to expect in the response.
 
 ---
 
-### FastAPI features
+## 4. Running the lab
 
-1. **Request Body Reading**: When a client sends a request to a FastAPI endpoint, the request can include a body with data. For routes that expect data (commonly POST, PUT, or PATCH requests), this data is often in JSON format. FastAPI automatically reads the request body by checking the Content-Type header, which should be set to application/json for JSON payloads.
-2. **Data Conversion**: Once the request body is read, FastAPI utilizes Pydantic models to parse the JSON data. Pydantic attempts to construct an instance of the specified model using the data from the request body. During this instantiation, Pydantic converts the JSON data into the proper Python data types as declared in the model.
-    - For instance, if the JSON object has a field like petal_length with a value of "5.1" (a string), and the model expects a float, Pydantic will transform the string into a float. If conversion isn't possible (say, the value was "five point one"), Pydantic will raise a validation error.
-3. **Data Validation**: Pydantic checks that all required fields are present and that the values are of the correct type, adhering to any constraints defined in the model (such as string length or number range). If the validation passes, the endpoint has a verified Python object to work with. If validation fails (due to missing fields, incorrect types, or constraint violations), FastAPI responds with a 422 Unprocessable Entity status. This response includes a JSON body detailing the validation errors, aiding clients in correcting their request data.
-4. **Error Handling**: Error handling in FastAPI can be effectively managed using the HTTPException class. HTTPException is used to explicitly signal an HTTP error status code and return additional details about the error. When an HTTPException is raised within a route, FastAPI will catch the exception and use its content to form the HTTP response.
-- **Instantiation**: The HTTPException class is instantiated with at least two arguments: status_code and detail. The status_code argument is an integer that represents the HTTP status code (e.g., 404 for Not Found, 400 for Bad Request). The detail argument is a string or any JSON-encodable object that describes the error.
-- **Response**: When an HTTPException is raised, FastAPI sends an HTTP response with the status code specified. The detail provided in the HTTPException is sent as the body of the response in JSON format.
+### Step 1: Train the model
 
-```python
-from fastapi import FastAPI, HTTPException
-
-app = FastAPI()
-
-@app.get("/items/{item_id}")
-async def read_item(item_id: int):
-    item = get_item_by_id(item_id)  # Hypothetical function to fetch an item
-    if item is None:
-        raise HTTPException(status_code=404, detail=f"Item with ID {item_id} not found")
-    return item
+```bash
+cd src
+python train.py
 ```
 
-In this example, **get_item_by_id** is a function that retrieves an item based on its ID. If no item with the given ID is found, an HTTPException with a 404 Not Found status code is raised, and the detail message is customized to include the ID of the item that was not found.
+A successful run prints something like:
 
-FastAPI will catch this exception and return a response with a 404 status code and a JSON body like this:
-
-```json
-{
-    "detail": "Item with ID 1 not found"
-}
 ```
-- For more information on how to handle errors in FASTAPI refer to this [documentation](https://fastapi.tiangolo.com/tutorial/handling-errors/).
+Saved model bundle to .../FastAPI_Labs/model/wine_model.pkl
+  version       : 20261129215230
+  test accuracy : 1.0
+  test F1 macro : 1.0
+```
+
+The Wine dataset ships with scikit-learn, so nothing is downloaded. The version is the training timestamp (UTC), so yours will differ.
+
+### Step 2: Start the API
+
+From inside `src/`:
+
+```bash
+uvicorn main:app --reload
+```
+
+On a successful start, the log shows the model loading once at startup:
+
+```
+INFO:     Waiting for application startup.
+... INFO wine_api: Loaded model 20261129215230 from .../model/wine_model.pkl
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+```
+
+(`main` is the file `main.py`, `app` is the FastAPI object in it, and `--reload` restarts the server when code changes. Use `--reload` only during development.)
+
+### Step 3: Try it in the browser
+
+Open **<http://127.0.0.1:8000/docs>**. You'll see the interactive Swagger UI with endpoints grouped under **health**, **prediction** and **model**. The lock icon on `/model/reload` means it requires the API key.
+
+![Swagger docs page](assets/docs.png)
+
+Click `POST /predict`, then **Try it out**. The request body is pre-filled with a valid example from the schema:
+
+![POST /predict request body](assets/predict_response1.png)
+
+Click **Execute**. A successful call returns **200** with the predicted cultivar, confidence, per-class probabilities, any out-of-range warnings and the model version. The response headers include `x-process-time-ms` and `x-request-id`, which are added by the custom middleware:
+
+![POST /predict response](assets/predict_response2.png)
+
+To call `POST /model/reload` from the docs page, click **Authorize** (top right) and enter the API key `lab-admin-key`.
+
+### Step 4: Try it from a terminal
+
+Open a **second terminal** while the server keeps running:
+
+```bash
+# Health check
+curl http://127.0.0.1:8000/health
+# {"status":"healthy","model_loaded":true,"model_version":"20261129215230"}
+
+# Single prediction (-i also prints the response headers)
+curl -i -X POST http://127.0.0.1:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"alcohol":13.2,"malic_acid":1.78,"ash":2.14,"alcalinity_of_ash":11.2,"magnesium":100,
+       "total_phenols":2.65,"flavanoids":2.76,"nonflavanoid_phenols":0.26,"proanthocyanins":1.28,
+       "color_intensity":4.38,"hue":1.05,"od280_od315_of_diluted_wines":3.4,"proline":1050}'
+```
+
+Expected response:
+
+```
+HTTP/1.1 200 OK
+x-request-id: c4ff6798ffc8
+x-process-time-ms: 2.93
+
+{"label":0,"cultivar":"cultivar_1","confidence":0.97,
+ "probabilities":{"cultivar_1":0.97,"cultivar_2":0.02,"cultivar_3":0.01},
+ "warnings":[],"model_version":"20261129215230"}
+```
+
+More calls:
+
+```bash
+# Batch prediction (expect cultivar_2 and cultivar_3)
+curl -X POST http://127.0.0.1:8000/predict/batch -H "Content-Type: application/json" -d '{"samples":[
+ {"alcohol":12.37,"malic_acid":0.94,"ash":1.36,"alcalinity_of_ash":10.6,"magnesium":88,"total_phenols":1.98,"flavanoids":0.57,"nonflavanoid_phenols":0.28,"proanthocyanins":0.42,"color_intensity":1.95,"hue":1.05,"od280_od315_of_diluted_wines":1.82,"proline":520},
+ {"alcohol":13.17,"malic_acid":2.59,"ash":2.37,"alcalinity_of_ash":20,"magnesium":120,"total_phenols":1.65,"flavanoids":0.68,"nonflavanoid_phenols":0.53,"proanthocyanins":1.46,"color_intensity":9.3,"hue":0.6,"od280_od315_of_diluted_wines":1.62,"proline":840}]}'
+
+# Invalid input: returns 422 with one error per bad or missing field
+curl -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" -d '{"alcohol":-1}'
+
+# Model metadata and test metrics
+curl http://127.0.0.1:8000/model/info
+
+# Hot reload: 401 without a key, 200 with one
+curl -X POST http://127.0.0.1:8000/model/reload
+curl -X POST http://127.0.0.1:8000/model/reload -H "X-API-Key: lab-admin-key"
+# {"status":"reloaded","previous_version":"...","current_version":"..."}
+```
+
+> **Windows PowerShell:** `curl` is an alias for something else there. Use `curl.exe`, or just use the `/docs` page.
+
+To try hot reload: leave the server running, run `python train.py` again in another terminal, then call `/model/reload` with the key. `current_version` changes to the new timestamp without restarting the server.
+
+Each request is also logged by the server with its ID, status and latency:
+
+```
+INFO wine_api: id=c4ff6798ffc8 POST /predict -> 200 (2.93 ms)
+INFO wine_api: id=b0880b95fff1 POST /predict -> 422 (0.55 ms)
+```
+
+Stop the server with `Ctrl+C`.
+
+### Step 5: Run the tests
+
+From the lab root (`FastAPI_Labs/`, not `src/`):
+
+```bash
+cd ..          # if you are still in src/
+pytest -v
+```
+
+A successful run ends with:
+
+```
+tests/test_api.py::test_health_ok PASSED
+tests/test_api.py::test_health_503_when_model_missing PASSED
+tests/test_api.py::test_predict_single PASSED
+tests/test_api.py::test_predict_rejects_negative_value PASSED
+tests/test_api.py::test_predict_rejects_missing_and_extra_fields PASSED
+tests/test_api.py::test_out_of_range_warning PASSED
+tests/test_api.py::test_batch PASSED
+tests/test_api.py::test_batch_limits PASSED
+tests/test_api.py::test_model_info PASSED
+tests/test_api.py::test_reload_requires_api_key PASSED
+======================== 10 passed ========================
+```
+
+The tests train their own model in a temporary folder, so they don't need Step 1 and don't overwrite `model/wine_model.pkl`. (Two deprecation warnings from starlette/anyio are harmless.)
+
+### Configuration (optional)
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `API_KEY` | `lab-admin-key` | key required in the `X-API-Key` header for `/model/reload` |
+| `MODEL_PATH` | `<lab>/model/wine_model.pkl` | where `train.py` writes the model and the API reads it |
+| `MAX_BATCH_SIZE` | `100` | maximum number of samples per `/predict/batch` request |
+
+Example: `API_KEY=my-secret uvicorn main:app`
+
+---
+
+## 5. API reference
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/` | – | service name, version and links |
+| GET | `/health` | – | **200** if the model is loaded, **503** if not |
+| POST | `/predict` | – | classify one sample: label, cultivar, confidence, per-class probabilities, out-of-range warnings |
+| POST | `/predict/batch` | – | classify 1–100 samples in one request |
+| GET | `/model/info` | – | model version, training time, algorithm, features, classes, test metrics |
+| POST | `/model/reload` | `X-API-Key` | reload the model from disk without restarting |
+
+Request body fields (all required, all numbers): `alcohol`, `malic_acid`, `ash`, `alcalinity_of_ash`, `magnesium`, `total_phenols`, `flavanoids`, `nonflavanoid_phenols`, `proanthocyanins`, `color_intensity`, `hue`, `od280_od315_of_diluted_wines`, `proline`.
